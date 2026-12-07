@@ -143,6 +143,17 @@ def createLongAssembly(data_inputs, pool):
                 if max(a, u) <= min(b, v)
             ]
 
+        # Exclusions above refer to the unwrapped fragment. Shift them into the
+        # exact sequence passed to level-one assembly, including the landing
+        # overhang and the enzyme's recognition site and spacer.
+        prepend_sequence = landingPadOverhangs[0] + oligoPoolSpecification['CUT_SITE_SEQUENCES'][levelTwoEnzyme][0]
+        if no_overhangs_ranges_in_fragment is not None:
+            prepend_length = len(prepend_sequence)
+            no_overhangs_ranges_in_fragment = [
+                [begin + prepend_length, end + prepend_length]
+                for begin, end in no_overhangs_ranges_in_fragment
+            ]
+
         fragment = {'name' : f"{assembly_name};L2-frag-{n}",
                     'combinatorial_set' : combinatorial_set,
                     'assembly_id' : assembly_id + float(n+1)/100.0,
@@ -346,7 +357,8 @@ def createAssembly(data_inputs):
                     L_max=maximum_fragment_length,
                     calculateWeights=calculateWeights,
                     include_last_edge_cost=True,
-                    beam_size=2,
+                    beam_size=16,
+                    full_set_fidelity=True,
                     beam_by_node=True,
                     initial_solution=initial_solution,   # input cached initial solution
                 )
@@ -362,7 +374,8 @@ def createAssembly(data_inputs):
                     L_max=maximum_fragment_length,
                     calculateWeights=calculateWeights,
                     include_last_edge_cost=False,
-                    beam_size=2,
+                    beam_size=16,
+                    full_set_fidelity=True,
                     beam_by_node=True,
                     state_compressor=None,
                     initial_solution=initial_solution,   # input cached initial solution
@@ -389,7 +402,8 @@ def createAssembly(data_inputs):
                 L_max=maximum_fragment_length,
                 calculateWeights=calculateWeights,
                 include_last_edge_cost=True,
-                beam_size=2,
+                beam_size=16,
+                full_set_fidelity=True,
                 beam_by_node=True,
                 anchors = anchors,
             )
@@ -403,7 +417,8 @@ def createAssembly(data_inputs):
                 L_max=maximum_fragment_length,
                 calculateWeights=calculateWeights,
                 include_last_edge_cost=False,
-                beam_size=2,
+                beam_size=16,
+                full_set_fidelity=True,
                 beam_by_node=True,
                 state_compressor=None,
             )
@@ -411,6 +426,8 @@ def createAssembly(data_inputs):
 
     # ---------- Fallback second try (your existing logic) ----------
     if (not S.reached) or (S.sum_dynamic_cost > 0.01):
+        incumbent = (S, allowableOverhangPositions, shifted_p1nt_overhang_positions,
+                     shifted_n1nt_overhang_positions, calculateWeights, cache_key)
         (allowableOverhangPositions, shifted_p1nt_overhang_positions, shifted_n1nt_overhang_positions, calculateWeights) = getOverhangPositions(oligoPoolSpecification, sequence, enzyme, overhang_length, maximum_fragment_length, no_overhangs_position_range_list=no_overhangs_position_range_list, MIN_AVG_FIDELITY=0.60, position_step=1)
         minimum_fragment_length = 100
         cache_key = (combinatorial_set, enzyme, circular, overhang_length, minimum_fragment_length, maximum_fragment_length, seqlen)
@@ -432,7 +449,8 @@ def createAssembly(data_inputs):
                     L_max=maximum_fragment_length,
                     calculateWeights=calculateWeights,
                     include_last_edge_cost=True,
-                    beam_size=2,
+                    beam_size=16,
+                    full_set_fidelity=True,
                     beam_by_node=True,
                     anchors = anchors,
                 )
@@ -446,7 +464,8 @@ def createAssembly(data_inputs):
                     L_max=maximum_fragment_length,
                     calculateWeights=calculateWeights,
                     include_last_edge_cost=False,
-                    beam_size=2,
+                    beam_size=16,
+                    full_set_fidelity=True,
                     beam_by_node=True,
                     state_compressor=None,
                 )
@@ -454,10 +473,36 @@ def createAssembly(data_inputs):
                     print(f'Could not find solution on 2nd try [split_line_adaptive_weights solution {S}]')
                     print(f'sequence: {sequence}')
 
+        # A wider candidate pool and relaxed fragment minimum can still lose
+        # a good path through beam pruning. Never replace a better incumbent.
+        if incumbent[0].reached and (not S.reached or
+                                    incumbent[0].sum_dynamic_cost <= S.sum_dynamic_cost):
+            (S, allowableOverhangPositions, shifted_p1nt_overhang_positions,
+             shifted_n1nt_overhang_positions, calculateWeights, cache_key) = incumbent
+
         if not S.reached:
             assembly = {'id': assembly_id, 'name': assembly_name, 'sequence': sequence, 'is_circular': circular,
                         'assembly_enzyme': enzyme, 'combinatorial_set': combinatorial_set}
             return (False, assembly, f'Assembly {assembly_name} [{assembly_id}]: No build solution found!')
+
+    # Validate the actual junction path, including results reused from cache.
+    from GeneticSystemsCalculator_Build_Helpers import overhang_identity, is_palindromic_overhang
+    junctions = [(segment.begin_sequence, segment.start) for segment in S.segments]
+    if not circular:
+        junctions.append((S.segments[-1].end_sequence, S.segments[-1].end))
+    identities = [overhang_identity(oh) for oh, _ in junctions]
+    if (any(is_palindromic_overhang(oh) for oh, _ in junctions)
+            or len(set(identities)) != len(identities)):
+        assembly = {'id': assembly_id, 'name': assembly_name, 'sequence': sequence,
+                    'is_circular': circular, 'assembly_enzyme': enzyme,
+                    'combinatorial_set': combinatorial_set}
+        return (False, assembly, 'Assembly contains palindromic, duplicate, or reverse-complement overhangs')
+    # Solver costs are search heuristics, not the fidelity of the final set.
+    # Score each physical junction once, including both linear endpoints and
+    # only one copy of a circular closing junction.
+    ligation_fidelity = calculateLigationFidelity(
+        oligoPoolSpecification, junctions, enzyme,
+        shifted_p1nt_overhang_positions, shifted_n1nt_overhang_positions)
 
     # ---------- Update cache with this solution (store internal cut positions only) ----------
     # (We cache only if it truly reached.)
@@ -467,13 +512,12 @@ def createAssembly(data_inputs):
         SPLIT_SOLUTION_BY_COMBO_SET[cache_key] = {
             'positions': internal_positions,
             'meta': {
-                'ligation_fidelity': 1.0 - S.sum_dynamic_cost,
+                'ligation_fidelity': ligation_fidelity,
                 'N': S.N,
             }
         }
 
     # ---------- Build assembly ----------
-    ligation_fidelity = 1.0 - S.sum_dynamic_cost
     numFragments = S.N
     fragmentList = []
     for n in range(numFragments):
@@ -573,6 +617,106 @@ def calculateLigationFidelity(oligoPoolSpecification, overhangSet, enzyme, shift
 
     min_ligation_fidelity = min(ligation_fidelity, ligation_fidelity_revcomp)
     return min_ligation_fidelity
+
+def selectOptimalOverhangs(assembly_enzyme, previously_used_overhangs, number_of_needed_overhangs):
+    """Return a list of new overhangs maximizing predicted combined fidelity.
+
+    ``number_of_needed_overhangs`` counts additional junctions. Previously used
+    overhangs are fixed junctions in the same reaction, not merely a blacklist.
+    Enzyme aliases accepted by ``normalize_build_enzyme`` are supported; DNA
+    strings are stripped and uppercased without modifying the caller's list.
+
+    Uses the bundled ligation counts and ``calculateLigationFidelity`` with no
+    shifted-overhang terms (flanking sequences are not supplied). New junctions
+    cannot be palindromic or repeat an existing/new junction in either orientation.
+    Existing palindromes are rejected. Duplicate existing junctions,
+    including reverse complements, invalid DNA, and impossible counts raise
+    ValueError. A zero count returns an empty list after input validation.
+
+    A greedy incumbent accelerates an exact branch-and-bound search; it is not
+    the final optimization criterion. Both orientations are searched because
+    the predictor's minimum of strand-wise products depends on orientation.
+    Ties retain the first deterministic solution encountered. Worst-case runtime
+    is exponential, so selecting large sets may take substantial time.
+
+    Example: selectOptimalOverhangs('BsaI', ['TAAA', 'TTAG'], 2)
+    """
+    enzyme = normalize_build_enzyme(assembly_enzyme)
+    if enzyme is None:
+        raise ValueError('An assembly enzyme is required')
+    if (isinstance(number_of_needed_overhangs, bool)
+            or not isinstance(number_of_needed_overhangs, (int, np.integer))
+            or number_of_needed_overhangs < 0):
+        raise ValueError('number_of_needed_overhangs must be a nonnegative integer')
+    if not isinstance(previously_used_overhangs, (list, tuple)):
+        raise ValueError('previously_used_overhangs must be a list or tuple of DNA strings')
+
+    length = GoldenGatePool.OVERHANG_LENGTH[enzyme]
+    used = []
+    occupied = set()
+    for value in previously_used_overhangs:
+        if not isinstance(value, str):
+            raise ValueError('Previously used overhangs must be DNA strings')
+        overhang = value.strip().upper()
+        if len(overhang) != length or set(overhang) - set('ACGT'):
+            raise ValueError(f'Invalid overhang {value!r}: {enzyme} requires {length} ACGT bases')
+        if overhang == _revcomp(overhang):
+            raise ValueError(f'Palindromic overhang: {value!r}')
+        if overhang in occupied:
+            raise ValueError(f'Duplicate or reverse-complement overhang: {value!r}')
+        used.append(overhang)
+        occupied.update((overhang, _revcomp(overhang)))
+    if number_of_needed_overhangs == 0:
+        return []
+
+    # Reuse the data loader without creating primer-design or screening state.
+    data = GoldenGatePool.__new__(GoldenGatePool)
+    data.loadOverhangs()
+    spec = {'ALL_LIGATION_COUNTS': data.ALL_LIGATION_COUNTS}
+    candidates = sorted(oh for oh in data.ALL_OVERHANGS[enzyme]
+                        if oh not in occupied and oh != _revcomp(oh))
+    available_pairs = {min(oh, _revcomp(oh)) for oh in candidates}
+    if number_of_needed_overhangs > len(available_pairs):
+        raise ValueError(f'Only {len(available_pairs)} additional distinct junctions are available')
+
+    def score(new_overhangs):
+        junctions = [(oh, i) for i, oh in enumerate(used + new_overhangs)]
+        no_shifts = {i: None for _, i in junctions}
+        return calculateLigationFidelity(spec, junctions, enzyme, no_shifts, no_shifts)
+
+    best = []
+    remaining = candidates[:]
+    for _ in range(number_of_needed_overhangs):
+        chosen = max(remaining, key=lambda oh: score(best + [oh]))
+        best.append(chosen)
+        remaining = [oh for oh in remaining if oh not in (chosen, _revcomp(chosen))]
+    best_score = score(best)
+
+    def search(selected, remaining, partial_score):
+        nonlocal best, best_score
+        needed = number_of_needed_overhangs - len(selected)
+        if needed == 0:
+            if partial_score > best_score:
+                best, best_score = selected[:], partial_score
+            return
+        # With nonnegative ligation counts, adding junctions only increases
+        # denominators and adds factors <= 1. Partial fidelity is an upper bound.
+        if partial_score <= best_score:
+            return
+        if len({min(oh, _revcomp(oh)) for oh in remaining}) < needed:
+            return
+        for i, oh in enumerate(remaining):
+            if len(remaining) - i < needed:
+                break
+            extended = selected + [oh]
+            upper_bound = score(extended)
+            if upper_bound > best_score:
+                tail = [other for other in remaining[i + 1:] if other != _revcomp(oh)]
+                search(extended, tail, upper_bound)
+
+    search([], candidates, score([]))
+    return best
+
 
 def prepare_numba_ligation_data(
     oligoPoolSpecification,
@@ -1063,6 +1207,11 @@ class GoldenGatePool(object):
         maximum_oligo_length = oligoPoolSpecification.get('maximum_oligo_length', self.MAXIMUM_OLIGO_LENGTH)
         primer_sequence_length = oligoPoolSpecification.get('primer_sequence_length', self.DEFAULT_PRIMER_SEQUENCE_LENGTH)
 
+        # Normalize the complete list before any group-based comparison. Mixing
+        # original labels with normalized IDs makes membership depend on order.
+        for spec in sequenceSpecList:
+            spec['combinatorial_set'] = self.updateCombinatorialSet(spec.get('combinatorial_set'))
+
         for spec in sequenceSpecList:
             spec['sequence'] = spec['nucleotide_sequence'].upper()
             enzyme = spec.get('enzyme', spec.get('assembly_enzyme', 'BsaI_HFv2'))
@@ -1084,11 +1233,6 @@ class GoldenGatePool(object):
 
             # combinatorial_set defines which assemblies take place together inside the same well
             # if two assemblies have the same value of combinatorial_set, their assemblies take place in the same well (combinatorial assembly)
-            if 'combinatorial_set' in spec:
-                spec['combinatorial_set'] = self.updateCombinatorialSet(spec['combinatorial_set'])
-            else:
-                spec['combinatorial_set'] = self.updateCombinatorialSet(None)
-
             if oligoPoolSpecification['level_two_assembly_enzyme'] is not None and len(spec['sequence']) >= oligoPoolSpecification['LONG_ASSEMBLY_THRESHOLD']:
                 spec['long_assembly'] = True
                 spec['level_two_assembly_enzyme'] = spec.get('level_two_assembly_enzyme', oligoPoolSpecification['level_two_assembly_enzyme'])
@@ -1565,41 +1709,54 @@ class GoldenGatePool(object):
                         print(error_message)
                         oligoPoolSpecification['failed_assemblies'].append( (assembly, error_message) )
 
-        for (counter, well) in enumerate(uniqueWells):
+        # A pooled well must have one junction ordering. Identical junction
+        # labels at different steps permit cross-variant shortcuts (deletions)
+        # even when every individual assembly has matching adjacent ends.
+        for well in uniqueWells:
             assemblyList = [assembly for assembly in librarySpecs if assembly['well_number'] == well]
-            numFragmentsPerOnePotAssembly = [len(assembly['fragment_list']) for assembly in assemblyList ]
-
-            pairedOverhangs_5p = {}
-            pairedOverhangs_3p = {}
-
+            reference = None
+            reference_path = None
             for assembly in assemblyList:
-                id = assembly['id']
-                name = assembly['name']
-                fragmentList = assembly['fragment_list']
+                fragments = assembly['fragment_list']
+                problems = []
+                circular = bool(assembly['is_circular'])
+                path = ()
+                if not fragments:
+                    problems.append('has no fragments')
+                else:
+                    path = tuple([fragments[0]['overhang_5p']] +
+                                 [fragment['overhang_3p'] for fragment in fragments])
+                    if any(left['overhang_3p'] != right['overhang_5p']
+                           for left, right in zip(fragments, fragments[1:])):
+                        problems.append('has nonmatching adjacent fragment overhangs')
+                    if circular:
+                        if path[-1] != path[0]:
+                            problems.append('has nonmatching circular closing overhangs')
+                        # A circular path may start at any junction. Ignore the
+                        # closing duplicate and compare rotations, not reversal.
+                        path = path[:-1]
+                    from GeneticSystemsCalculator_Build_Helpers import overhang_identity, is_palindromic_overhang
+                    if any(is_palindromic_overhang(oh) for oh in path):
+                        problems.append('has a palindromic overhang, allowing unintended ligations')
+                    if len({overhang_identity(oh) for oh in path}) != len(path):
+                        problems.append('reuses an overhang or its reverse complement at multiple junctions, allowing unintended ligations')
+                    if circular:
+                        path = min(path[i:] + path[:i] for i in range(len(path)))
 
-                for (oligoNum, fragment) in enumerate(fragmentList):
-                    overhang_5p = fragment['overhang_5p']
-                    overhang_3p = fragment['overhang_3p']
-
-                    if overhang_5p in pairedOverhangs_5p:
-                        overhang_3p = pairedOverhangs_5p[overhang_5p]
-                        expected_overhang_5p = pairedOverhangs_3p[overhang_3p]
-                        if overhang_5p != expected_overhang_5p:
-                            error_message= f"*** ERROR *** OLIGO SEQUENCE in ASSEMBLY {name} [{id}] has mismatched 5p overhangs. Expected {expected_overhang_5p} but actual is {overhang_5p}"
-                            print(error_message)
-                            oligoPoolSpecification['failed_assemblies'].append( (assembly, error_message) )
-                    else:
-                        pairedOverhangs_5p[overhang_5p] = overhang_3p
-
-                    if overhang_3p in pairedOverhangs_3p:
-                        overhang_5p = pairedOverhangs_3p[overhang_3p]
-                        expected_overhang_3p = pairedOverhangs_5p[overhang_5p]
-                        if overhang_3p != expected_overhang_3p:
-                            error_message = f"*** ERROR *** OLIGO SEQUENCE in ASSEMBLY {name} [{id}] has mismatched 3p overhangs. Expected {expected_overhang_3p} but actual is {overhang_3p}"
-                            print(error_message)
-                            oligoPoolSpecification['failed_assemblies'].append( (assembly, error_message) )
-                    else:
-                        pairedOverhangs_3p[overhang_3p] = overhang_5p
+                signature = (assembly['assembly_enzyme'], circular, path)
+                if reference is None:
+                    reference, reference_path = assembly, signature
+                elif signature != reference_path:
+                    problems.append(
+                        f"has incompatible pooled overhang ordering relative to {reference['name']} "
+                        f"[{reference['id']}]: expected {reference_path[2]}, actual {path}; "
+                        'cross-overhang ligations may produce internal deletions or other unintended products'
+                    )
+                for problem in problems:
+                    error_message = (f"*** ERROR *** ASSEMBLY {assembly['name']} [{assembly['id']}] "
+                                     f"in well {well} {problem}.")
+                    print(error_message)
+                    oligoPoolSpecification['failed_assemblies'].append((assembly, error_message))
 
         return oligoPoolSpecification
 

@@ -22,6 +22,24 @@ Index = int
 Selected = Tuple[Index, ...]
 Tail  = Tuple[Index, ...]  # last-K extended indices
 
+def overhang_identity(sequence):
+    """Identity of a junction independent of strand orientation and length."""
+    if sequence is None:
+        return None
+    sequence = sequence.upper()
+    reverse_complement = sequence.translate(str.maketrans('ACGT', 'TGCA'))[::-1]
+    return min(sequence, reverse_complement)
+
+
+def is_palindromic_overhang(sequence):
+    """Whether a DNA overhang equals its reverse complement."""
+    if sequence is None:
+        return False
+    sequence = sequence.upper()
+    return (bool(sequence) and not (set(sequence) - set('ACGT'))
+            and sequence == sequence.translate(str.maketrans('ACGT', 'TGCA'))[::-1])
+
+
 @dataclass
 class Segment:
     start: int
@@ -52,6 +70,7 @@ def split_line_adaptive_weights(
     beam_by_node: bool = True,
     state_compressor: Optional[Callable[[Selected], Selected]] = None,
     initial_solution: Optional[Sequence[Tuple[int, Optional[str]]]] = None,
+    full_set_fidelity: bool = False,
 ) -> Solution:
 
     # 0) Normalize ...
@@ -78,12 +97,15 @@ def split_line_adaptive_weights(
             continue
         seen.add(p)
         norm.append(p)
-        seqs_norm.append(s if s is None else str(s))
+        seqs_norm.append(None if is_palindromic_overhang(s) else s)
 
     M = len(norm)
     if M < 2:
         return Solution(0, [], [], [], float("inf"), False)
 
+    # Terminal junctions are mandatory and cannot be replaced by an internal cut.
+    if seqs_norm[0] is None or seqs_norm[-1] is None:
+        return Solution(0, [], [], [], float("inf"), False)
     pos_to_idx = {p: i for i, p in enumerate(norm)}
 
     # A short linear sequence can be assembled as one fragment.  In that case
@@ -95,13 +117,10 @@ def split_line_adaptive_weights(
         if start_idx is not None and end_idx is not None:
             start_seq = seqs_norm[start_idx]
             end_seq = seqs_norm[end_idx]
-            if start_seq is not None and end_seq is not None and start_seq != end_seq:
-                if include_last_edge_cost:
-                    w_list = calculateWeights([0], [L_total])
-                    w = w_list[0] if (isinstance(w_list, (list, tuple)) and len(w_list) >= 1) else 1.0
-                    cost = 1.0 - max(0.0, min(1.0, float(w)))
-                else:
-                    cost = 0.0
+            if start_seq is not None and end_seq is not None and overhang_identity(start_seq) != overhang_identity(end_seq):
+                # A single fragment still has two competing terminal junctions.
+                w_list = calculateWeights([0], [L_total])
+                cost = 1.0 - max(0.0, min(1.0, float(w_list[0])))
                 return Solution(
                     N=1,
                     positions=[0, L_total],
@@ -135,7 +154,7 @@ def split_line_adaptive_weights(
         s_start = seqs_norm[cut_indices[0]]
         if s_start is None:
             return Solution(0, [], [], [], float("inf"), False)
-        used_seqs.add(s_start)
+        used_seqs.add(overhang_identity(s_start))
 
         for a_idx, b_idx in zip(cut_indices[:-1], cut_indices[1:]):
             seg_len = norm[b_idx] - norm[a_idx]
@@ -144,9 +163,9 @@ def split_line_adaptive_weights(
             s_end = seqs_norm[b_idx]
             if s_end is None:
                 return Solution(0, [], [], [], float("inf"), False)
-            if s_end in used_seqs:
+            if overhang_identity(s_end) in used_seqs:
                 return Solution(0, [], [], [], float("inf"), False)
-            used_seqs.add(s_end)
+            used_seqs.add(overhang_identity(s_end))
 
         # Compute dynamic cost
         total_cost = 0.0
@@ -158,7 +177,7 @@ def split_line_adaptive_weights(
             w = w_list[0] if (isinstance(w_list, (list, tuple)) and len(w_list) >= 1) else 1.0
             w = 1.0 if w > 1.0 else (0.0 if w < 0.0 else float(w))
             add_cost = 0.0 if (last_edge and not include_last_edge_cost) else (1.0 - w)
-            total_cost += add_cost
+            total_cost = 1.0 - w if full_set_fidelity else total_cost + add_cost
             selected_so_far.append(next_pos)
 
         xs = cut_positions
@@ -228,8 +247,8 @@ def split_line_adaptive_weights(
     # Seed used_seqs with the START cut's 4-mer (strict)
     start_seq = seqs_norm[0]
     prev_layer: Dict[Tuple[Index, Selected, FrozenSet[str]], Label] = {
-        (0, compress((0,)), frozenset({start_seq})): Label(
-            node=0, cost=0.0, selected=(0,), seq=start_seq, used_seqs=frozenset({start_seq})
+        (0, compress((0,)), frozenset({overhang_identity(start_seq)})): Label(
+            node=0, cost=0.0, selected=(0,), seq=start_seq, used_seqs=frozenset({overhang_identity(start_seq)})
         )
     }
 
@@ -252,7 +271,7 @@ def split_line_adaptive_weights(
             cand_indices, cand_positions = [], []
             for i in range(lo, hi):
                 s_i = seqs_norm[i]
-                if (s_i is not None) and (s_i not in used):
+                if (s_i is not None) and (overhang_identity(s_i) not in used):
                     cand_indices.append(i)
                     cand_positions.append(norm[i])
             if not cand_indices:
@@ -268,8 +287,8 @@ def split_line_adaptive_weights(
                     add_cost = 0.0
 
                 s_i = seqs_norm[i]  # must be non-None by filter above
-                next_used = used | {s_i}
-                new_cost = lab.cost + add_cost
+                next_used = used | {overhang_identity(s_i)}
+                new_cost = 1.0 - w if full_set_fidelity else lab.cost + add_cost
                 new_selected = lab.selected + (i,)
                 new_label = Label(
                     node=i, cost=new_cost, selected=new_selected, seq=s_i,
@@ -365,15 +384,20 @@ def split_circle_adaptive_weights(
     beam_by_node: bool = True,
     K: Optional[int] = 0,                      # last-K dependence for dynamic weights (speed critical)
     anchors: Optional[Iterable[int]] = None,   # subset of start indices to try (into normalized array)
+    full_set_fidelity: bool = False,
 ) -> CircleSolution:
     """
+    Circular beam search. With full_set_fidelity, score every selected junction
+    together and retain the entire path; K and additive edge costs are ignored.
+    A finite beam is a heuristic, not a guarantee of the global optimum.
+
     Faster circular split with:
       - lengths in [L_min, L_max],
-      - 4-mer uniqueness (each internal cut uses a distinct 4-mer),
+      - junction uniqueness (including reverse complements),
       - fewest segments first; among those, minimal dynamic weight cost.
 
     Performance keys:
-      * 4-mer uniqueness tracked by a 256-bit mask (int).
+      * Strand-independent junction uniqueness tracked by an integer bitmask.
       * State stores only the last K cuts (Tail) + bitmask. Exact if weights are K-local.
       * Optional fast weight API: return a LIST of weights aligned to the candidates for that state.
         (Dict is still accepted; LIST is faster.)
@@ -399,8 +423,11 @@ def split_circle_adaptive_weights(
     if M == 0:
         return CircleSolution(0, [], [], [], float("inf"), False, None)
 
-    # Map 4-mers to ids once; duplicate for extended arrays
-    seq_id  = [_seq4_to_id(s) for s in seq]
+    # Share one bit between reverse complements. Dynamic IDs also support
+    # SapI's three-base overhangs (the former four-base encoder returned -1).
+    identities = [None if is_palindromic_overhang(s) else overhang_identity(s) for s in seq]
+    identity_ids = {key: i for i, key in enumerate(dict.fromkeys(identities)) if key is not None}
+    seq_id = [identity_ids.get(key, -1) for key in identities]
     pos_ext = pos + [q + L_total for q in pos]
     seq_ext = seq + seq[:]             # for output
     id_ext  = seq_id + seq_id[:]       # for bitmask check
@@ -419,7 +446,7 @@ def split_circle_adaptive_weights(
                 continue
             if include_last_edge_cost:
                 try:
-                    w_out = calculateWeights([pos[s]], [pos[s]])
+                    w_out = calculateWeights([], [pos[s]])
                 except TypeError:
                     w_out = calculateWeights([pos[s]])
                 if isinstance(w_out, list):
@@ -504,6 +531,8 @@ def split_circle_adaptive_weights(
     labels_pool: List[Label] = []  # for cheap parent pointers
 
     def make_tail(prev_tail: Tail, i: int) -> Tail:
+        if full_set_fidelity:
+            return prev_tail + (i,)
         if K is None or K <= 0:
             return ()  # don't keep history (slower weights)
         if not prev_tail:
@@ -528,6 +557,8 @@ def split_circle_adaptive_weights(
     best_cost: float = float("inf")
 
     for s in anchor_idxs:
+        if id_ext[s] < 0:
+            continue
         N_star = min_segments_from(s)
         if N_star >= INF_INT:
             continue
@@ -539,7 +570,7 @@ def split_circle_adaptive_weights(
         start_mask = 0
         if id_ext[s] >= 0:
             start_mask = update_mask(0, id_ext[s])
-        start_tail = (s,) if (K and K > 0) else ()
+        start_tail = (s,) if full_set_fidelity or (K and K > 0) else ()
         start_label = Label(node=s, cost=0.0, parent=-1, tail=start_tail, mask=start_mask)
         labels_pool.clear()
         labels_pool.append(start_label)
@@ -581,7 +612,7 @@ def split_circle_adaptive_weights(
                     # ---------------------------------------------------------------
 
                     # uniqueness (allow s+M even if same as anchor since it's the same cut)
-                    if i != s+M and seq_used(mask_j, id_ext[i]):
+                    if id_ext[i] < 0 or (i != s+M and seq_used(mask_j, id_ext[i])):
                         continue
                     cand_indices.append(i)
                     cand_pos_mod.append(pos[i % M])
@@ -590,12 +621,16 @@ def split_circle_adaptive_weights(
                     continue
 
                 # LAST-K positions (modulo) for this state; pass to weight function
-                if K and K > 0:
+                if full_set_fidelity or (K and K > 0):
                     sel_tail_mod = [pos[t % M] for t in tail_j]
                 else:
                     sel_tail_mod = [pos[node_j % M]]
+                # Closing is always the last candidate. Exclude it from this
+                # batch so full-set callbacks never receive the anchor twice.
+                scoring_candidates = (cand_pos_mod[:-1] if full_set_fidelity
+                                      and cand_indices[-1] == s + M else cand_pos_mod)
                 try:
-                    w_out = calculateWeights(sel_tail_mod, cand_pos_mod)
+                    w_out = calculateWeights(sel_tail_mod, scoring_candidates)
                 except TypeError:
                     w_out = calculateWeights(sel_tail_mod)
 
@@ -610,17 +645,23 @@ def split_circle_adaptive_weights(
                         if p_mod in w_out: return float(w_out[p_mod])
                         return 1.0
 
+                # The terminal node revisits the anchor: score that physical
+                # junction once, not twice in the full-set predictor.
+                closing_weight = None
+                if full_set_fidelity and s + M in cand_indices:
+                    closing_weight = calculateWeights(sel_tail_mod[1:], [pos[s]])[0]
+
                 # expand
                 for k, i in enumerate(cand_indices):
                     p_mod = cand_pos_mod[k]
-                    w = weight_at(k, i, p_mod)
+                    w = closing_weight if full_set_fidelity and i == s+M else weight_at(k, i, p_mod)
                     if   w < 0.0: w = 0.0
                     elif w > 1.0: w = 1.0
                     add_cost = 1.0 - w
                     if not include_last_edge_cost and i == s+M and layer == N_star:
                         add_cost = 0.0
 
-                    new_cost = lab.cost + add_cost
+                    new_cost = 1.0 - w if full_set_fidelity else lab.cost + add_cost
                     new_tail = make_tail(tail_j, i)
                     new_mask = mask_j if i == s+M else update_mask(mask_j, id_ext[i])
 
