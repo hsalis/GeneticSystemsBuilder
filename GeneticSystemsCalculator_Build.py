@@ -284,38 +284,53 @@ def getOverhangPositions(oligoPoolSpecification, sequence, enzyme, overhang_leng
         revcomp_func=_revcomp,
     )
 
-    def calculateWeights_fast_numba(
-        selected_positions,
-        candidate_positions,
-        SHIFT_PROBABILITY=0.001,
-    ):
-        # Build base set arrays in the same order
-        base_pos = np.asarray(selected_positions, dtype=np.int32)
-        base_overhang_idx = np.empty(base_pos.size, dtype=np.int32)
+    from collections import OrderedDict
+    # Bounded, per-assembly prefix cache: never reuse counts across sequences,
+    # enzymes, or shifted-flank contexts. Beam siblings share prefix totals.
+    state_cache = OrderedDict()
+    empty_positions = np.empty(0, dtype=np.int32)
+    empty_counts = np.empty((0, 6), dtype=np.int64)
 
-        for i, pos in enumerate(base_pos):
-            idx = allow_idx[pos]
-            if idx < 0:
-                raise KeyError(f"Position {pos} not found in allowableOverhangPositions / allow_idx mapping.")
-            base_overhang_idx[i] = idx
-
-        cand_pos = np.asarray(candidate_positions, dtype=np.int32)
-
-        weights = calculateWeights_numba(
-            base_overhang_idx, base_pos,
-            cand_pos,
-            allow_idx,
-            lig_matrix, rev_idx,
-            shift_p, shift_n,
-            SHIFT_PROBABILITY
-        )
-
-        # return python list
-        return weights.tolist()
+    def calculateWeights_fast_numba(selected_positions, candidate_positions,
+                                    SHIFT_PROBABILITY=0.001):
+        if len(candidate_positions) == 0:
+            return []
+        key = tuple(int(p) for p in selected_positions)
+        candidates = np.asarray(candidate_positions, dtype=np.int32)
+        for pos in key + tuple(int(p) for p in candidates):
+            if pos < 0 or pos >= len(allow_idx) or allow_idx[pos] < 0:
+                raise KeyError(f'Position {pos} not found in allowableOverhangPositions')
+        prefix = key
+        while prefix and prefix not in state_cache:
+            prefix = prefix[:-1]
+        if prefix:
+            base_positions, counts = state_cache[prefix]
+            state_cache.move_to_end(prefix)
+        else:
+            base_positions, counts = empty_positions, empty_counts
+        for pos in key[len(prefix):]:
+            counts = _extend_ligation_counts(base_positions, counts, pos, allow_idx,
+                                             lig_matrix, rev_idx, shift_p, shift_n)
+            base_positions = np.append(base_positions, np.int32(pos))
+        if key:
+            state_cache[key] = (base_positions, counts)
+            state_cache.move_to_end(key)
+            if len(state_cache) > 512:
+                state_cache.popitem(last=False)
+        return _incremental_candidate_weights(
+            base_positions, counts, candidates, allow_idx, lig_matrix, rev_idx,
+            shift_p, shift_n, SHIFT_PROBABILITY).tolist()
 
     return (allowableOverhangPositions, shifted_p1nt_overhang_positions, shifted_n1nt_overhang_positions, calculateWeights_fast_numba)
 
 def createAssembly(data_inputs):
+    """Design fragments with full-set fidelity and physical length constraints.
+
+    Circular search expands an anchor shortlist until circular_fidelity_target
+    (default 0.995) is reached or circular_max_anchor_trials (default 32) are
+    exhausted. Set both options to None to search every allowable anchor.
+    These are heuristic search controls, not a guarantee of global optimality.
+    """
 
     (oligoPoolSpecification, sequence, minimum_fragment_length, maximum_fragment_length, enzyme, circular, assembly_id, assembly_name, combinatorial_set, no_overhangs_position_range_list, circular_anchor, verbose) = data_inputs
 
@@ -323,6 +338,8 @@ def createAssembly(data_inputs):
 
     overhang_length = oligoPoolSpecification['OVERHANG_LENGTH'][enzyme]
     (allowableOverhangPositions, shifted_p1nt_overhang_positions, shifted_n1nt_overhang_positions, calculateWeights) = getOverhangPositions(oligoPoolSpecification, sequence, enzyme, overhang_length, maximum_fragment_length, no_overhangs_position_range_list=no_overhangs_position_range_list)
+    fidelity_target = oligoPoolSpecification.get('circular_fidelity_target', 0.995)
+    anchor_limit = oligoPoolSpecification.get('circular_max_anchor_trials', 32)
     if circular_anchor is not None:
         anchors = [circular_anchor]
     else:
@@ -341,48 +358,20 @@ def createAssembly(data_inputs):
     cached = SPLIT_SOLUTION_BY_COMBO_SET.get(cache_key)
 
     def evaluate_initial(cached_positions, allowableInitialOverhangPositions):
-        """Evaluate a cached split on the current sequence via DP's initial_solution mode."""
-        # keep only positions present for this sequence
-        internal_positions = [p for p in cached_positions if p in allowableInitialOverhangPositions]
-        # Build initial_solution as list[(position, overhang_4mer)]
-        initial_solution = [(p, allowableInitialOverhangPositions[p]) for p in internal_positions]
-        # Call the DP with initial_solution; if the circular version doesn't support it yet, fall back.
+        """Revalidate and rescore a cached path on the current sequence."""
+        if any(p not in allowableInitialOverhangPositions for p in cached_positions):
+            return None
+        initial_solution = [(p, allowableInitialOverhangPositions[p]) for p in cached_positions]
+        kwargs = dict(positions=list(allowableInitialOverhangPositions),
+                      sequences=list(allowableInitialOverhangPositions.values()),
+                      L_total=seqlen if circular else seqlen-overhang_length,
+                      L_min=minimum_fragment_length, L_max=maximum_fragment_length,
+                      calculateWeights=calculateWeights, include_last_edge_cost=circular,
+                      beam_size=16, full_set_fidelity=True, beam_by_node=True,
+                      initial_solution=initial_solution)
         if circular:
-            try:
-                return split_circle_adaptive_weights(
-                    positions=list(allowableInitialOverhangPositions.keys()),
-                    sequences=list(allowableInitialOverhangPositions.values()),
-                    L_total=seqlen-overhang_length,
-                    L_min=minimum_fragment_length,
-                    L_max=maximum_fragment_length,
-                    calculateWeights=calculateWeights,
-                    include_last_edge_cost=True,
-                    beam_size=16,
-                    full_set_fidelity=True,
-                    beam_by_node=True,
-                    initial_solution=initial_solution,   # input cached initial solution
-                )
-            except TypeError:
-                pass  # helper lacks initial_solution; fall through to solve fresh
-        else:
-            try:
-                return split_line_adaptive_weights(
-                    positions=list(allowableInitialOverhangPositions.keys()),
-                    sequences=list(allowableInitialOverhangPositions.values()),
-                    L_total=seqlen-overhang_length,
-                    L_min=minimum_fragment_length,
-                    L_max=maximum_fragment_length,
-                    calculateWeights=calculateWeights,
-                    include_last_edge_cost=False,
-                    beam_size=16,
-                    full_set_fidelity=True,
-                    beam_by_node=True,
-                    state_compressor=None,
-                    initial_solution=initial_solution,   # input cached initial solution
-                )
-            except TypeError:
-                pass
-        return None
+            return split_circle_adaptive_weights(**kwargs, anchors=anchors)
+        return split_line_adaptive_weights(**kwargs, state_compressor=None)
 
     if cached:
         S = evaluate_initial(cached.get('positions', []), allowableOverhangPositions)
@@ -397,7 +386,7 @@ def createAssembly(data_inputs):
             S = split_circle_adaptive_weights(
                 positions=list(allowableOverhangPositions.keys()),
                 sequences=list(allowableOverhangPositions.values()),
-                L_total=seqlen-overhang_length,
+                L_total=seqlen if circular else seqlen-overhang_length,
                 L_min=minimum_fragment_length,
                 L_max=maximum_fragment_length,
                 calculateWeights=calculateWeights,
@@ -406,13 +395,15 @@ def createAssembly(data_inputs):
                 full_set_fidelity=True,
                 beam_by_node=True,
                 anchors = anchors,
+                fidelity_target=fidelity_target,
+                max_anchor_trials=anchor_limit,
             )
             if S.reached and verbose: print('split_circle_adaptive_weights solution: ', S)
         else:
             S = split_line_adaptive_weights(
                 positions=list(allowableOverhangPositions.keys()),
                 sequences=list(allowableOverhangPositions.values()),
-                L_total=seqlen-overhang_length,
+                L_total=seqlen if circular else seqlen-overhang_length,
                 L_min=minimum_fragment_length,
                 L_max=maximum_fragment_length,
                 calculateWeights=calculateWeights,
@@ -425,7 +416,7 @@ def createAssembly(data_inputs):
             if S.reached and verbose: print('split_line_adaptive_weights solution: ', S)
 
     # ---------- Fallback second try (your existing logic) ----------
-    if (not S.reached) or (S.sum_dynamic_cost > 0.01):
+    if (not S.reached) or (S.sum_dynamic_cost > (1.0-fidelity_target if circular and fidelity_target is not None else 0.01)):
         incumbent = (S, allowableOverhangPositions, shifted_p1nt_overhang_positions,
                      shifted_n1nt_overhang_positions, calculateWeights, cache_key)
         (allowableOverhangPositions, shifted_p1nt_overhang_positions, shifted_n1nt_overhang_positions, calculateWeights) = getOverhangPositions(oligoPoolSpecification, sequence, enzyme, overhang_length, maximum_fragment_length, no_overhangs_position_range_list=no_overhangs_position_range_list, MIN_AVG_FIDELITY=0.60, position_step=1)
@@ -444,7 +435,7 @@ def createAssembly(data_inputs):
                 S = split_circle_adaptive_weights(
                     positions=list(allowableOverhangPositions.keys()),
                     sequences=list(allowableOverhangPositions.values()),
-                    L_total=seqlen-overhang_length,
+                    L_total=seqlen if circular else seqlen-overhang_length,
                     L_min=minimum_fragment_length,
                     L_max=maximum_fragment_length,
                     calculateWeights=calculateWeights,
@@ -453,13 +444,15 @@ def createAssembly(data_inputs):
                     full_set_fidelity=True,
                     beam_by_node=True,
                     anchors = anchors,
+                    fidelity_target=fidelity_target,
+                    max_anchor_trials=anchor_limit,
                 )
                 if verbose: print('2nd try split_circle_adaptive_weights solution: ', S)
             else:
                 S = split_line_adaptive_weights(
                     positions=list(allowableOverhangPositions.keys()),
                     sequences=list(allowableOverhangPositions.values()),
-                    L_total=seqlen-overhang_length,
+                    L_total=seqlen if circular else seqlen-overhang_length,
                     L_min=minimum_fragment_length,
                     L_max=maximum_fragment_length,
                     calculateWeights=calculateWeights,
@@ -508,7 +501,8 @@ def createAssembly(data_inputs):
     # (We cache only if it truly reached.)
     if S.reached:
         # positions list includes 0 and seqlen; cache only internal cuts
-        internal_positions = [p for p in S.positions if p not in (0, seqlen)]
+        internal_positions = ([segment.start for segment in S.segments] if circular else
+                              [p for p in S.positions if p not in (0, seqlen-overhang_length)])
         SPLIT_SOLUTION_BY_COMBO_SET[cache_key] = {
             'positions': internal_positions,
             'meta': {
@@ -525,13 +519,18 @@ def createAssembly(data_inputs):
         overhang_3p = S.segments[n].end_sequence
         begin_pos = S.segments[n].start
         end_pos = S.segments[n].end
-        if circular and begin_pos == end_pos and S.segments[n].length == seqlen - overhang_length:
+        if circular and begin_pos == end_pos and S.segments[n].length == seqlen:
             fragment_sequence = sequence[begin_pos: seqlen] + sequence[0: begin_pos + overhang_length]
         elif begin_pos > end_pos:  # circular fragment
             fragment_sequence = sequence[begin_pos: seqlen] + sequence[0: end_pos + overhang_length]
         else:
             fragment_sequence = sequence[begin_pos: end_pos + overhang_length]
 
+        if len(fragment_sequence) > maximum_fragment_length + overhang_length:
+            assembly = {'id': assembly_id, 'name': assembly_name, 'sequence': sequence,
+                        'is_circular': circular, 'assembly_enzyme': enzyme,
+                        'combinatorial_set': combinatorial_set}
+            return (False, assembly, 'Fragment exceeds the configured maximum length')
         fragment_with_cut_sites = fragmentConstructor(oligoPoolSpecification, fragment_sequence, enzyme)
         item = {'fragment_sequence': fragment_sequence, 'fragment_with_cut_sites': fragment_with_cut_sites,
                 'begin': begin_pos, 'end': end_pos + overhang_length,
@@ -792,6 +791,71 @@ def prepare_numba_ligation_data(
             shift_n[pos] = overhang_to_idx[ohn]
 
     return lig_matrix, rev_idx, allow_idx, shift_p, shift_n, overhang_to_idx
+
+@njit(cache=True)
+def _extend_ligation_counts(base_positions, base_counts, candidate, allow_idx,
+                            lig_matrix, rev_idx, shift_p, shift_n):
+    """Extend per-junction denominators in O(k), retaining integer counts.
+
+    Columns: unshifted forward/reverse, +1 forward/reverse, -1 forward/reverse.
+    Shift probabilities are applied only when computing fidelity, so cached
+    counts remain valid for different SHIFT_PROBABILITY values.
+    """
+    m = len(base_positions)
+    out = np.empty((m + 1, 6), dtype=np.int64)
+    out[:m] = base_counts
+    new = allow_idx[candidate]
+    new_rc = rev_idx[new]
+    out[m, 0] = lig_matrix[new, new] + lig_matrix[new, new_rc]
+    out[m, 1] = lig_matrix[new_rc, new_rc] + lig_matrix[new_rc, new]
+    for offset in range(2):
+        shifted = shift_p[candidate] if offset == 0 else shift_n[candidate]
+        out[m, 2 + 2*offset] = lig_matrix[new, rev_idx[shifted]] if shifted >= 0 else 0
+        out[m, 3 + 2*offset] = lig_matrix[new_rc, shifted] if shifted >= 0 else 0
+    for i in range(m):
+        old_pos = base_positions[i]
+        old = allow_idx[old_pos]
+        if old == new:
+            continue  # Match the reference predictor's sequence equality rule.
+        # Update each existing junction for the new competitor, and the new
+        # junction for each existing competitor, including both shifted ends.
+        for direction in range(2):
+            row = i if direction == 0 else m
+            target = old if direction == 0 else new
+            other = new if direction == 0 else old
+            other_pos = candidate if direction == 0 else old_pos
+            target_rc, other_rc = rev_idx[target], rev_idx[other]
+            out[row, 0] += lig_matrix[target, other] + lig_matrix[target, other_rc]
+            out[row, 1] += lig_matrix[target_rc, other_rc] + lig_matrix[target_rc, other]
+            for offset in range(2):
+                shifted = shift_p[other_pos] if offset == 0 else shift_n[other_pos]
+                if shifted >= 0:
+                    shifted_rc = rev_idx[shifted]
+                    out[row, 2+2*offset] += lig_matrix[target, shifted] + lig_matrix[target, shifted_rc]
+                    out[row, 3+2*offset] += lig_matrix[target_rc, shifted] + lig_matrix[target_rc, shifted_rc]
+    return out
+
+
+@njit(cache=True)
+def _incremental_candidate_weights(base_positions, base_counts, candidates,
+                                   allow_idx, lig_matrix, rev_idx, shift_p, shift_n,
+                                   shift_probability):
+    weights = np.empty(len(candidates), dtype=np.float64)
+    for t in range(len(candidates)):
+        counts = _extend_ligation_counts(base_positions, base_counts, candidates[t],
+                                         allow_idx, lig_matrix, rev_idx, shift_p, shift_n)
+        forward, reverse = 1.0, 1.0
+        for i in range(len(base_positions)+1):
+            pos = base_positions[i] if i < len(base_positions) else candidates[t]
+            idx = allow_idx[pos]
+            rc = rev_idx[idx]
+            denom = float(counts[i, 0]) + shift_probability*counts[i, 2] + shift_probability*counts[i, 4]
+            denom_rc = float(counts[i, 1]) + shift_probability*counts[i, 3] + shift_probability*counts[i, 5]
+            forward *= lig_matrix[idx, idx]/denom if denom > 0 else 0.0
+            reverse *= lig_matrix[rc, rc]/denom_rc if denom_rc > 0 else 0.0
+        weights[t] = min(forward, reverse)
+    return weights
+
 
 @njit(cache=True)
 def _ligation_fidelity_for_candidate(

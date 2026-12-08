@@ -385,8 +385,14 @@ def split_circle_adaptive_weights(
     K: Optional[int] = 0,                      # last-K dependence for dynamic weights (speed critical)
     anchors: Optional[Iterable[int]] = None,   # subset of start indices to try (into normalized array)
     full_set_fidelity: bool = False,
+    initial_solution: Optional[Sequence[Tuple[int, Optional[str]]]] = None,
+    fidelity_target: Optional[float] = None,
+    max_anchor_trials: Optional[int] = None,
 ) -> CircleSolution:
     """
+    L_total is the full circular sequence length (not length minus overhang).
+    L_min/L_max constrain physical cut-to-cut distances for every edge.
+
     Circular beam search. With full_set_fidelity, score every selected junction
     together and retain the entire path; K and additive edge costs are ignored.
     A finite beam is a heuristic, not a guarantee of the global optimum.
@@ -432,14 +438,39 @@ def split_circle_adaptive_weights(
     seq_ext = seq + seq[:]             # for output
     id_ext  = seq_id + seq_id[:]       # for bitmask check
 
-    # Shorter max fragment length just for the FINAL fragment that closes the circle.
-    LAST_EDGE_LMAX_DELTA = 4
-    L_max_last = L_max - LAST_EDGE_LMAX_DELTA
+    if initial_solution is not None:
+        # Validate cached coordinates against CURRENT candidates and sequences.
+        cuts = [int(p) for p, _ in initial_solution]
+        lookup = dict(zip(pos, seq))
+        valid = bool(cuts) and len(set(cuts)) == len(cuts) and all(p in lookup for p in cuts)
+        if valid:
+            cuts = sorted(cuts)
+            keys = [overhang_identity(lookup[p]) for p in cuts]
+            valid = (len(set(keys)) == len(keys)
+                     and all(not is_palindromic_overhang(lookup[p]) for p in cuts))
+        if valid and anchors is not None:
+            allowed = {pos[int(a) % M] for a in anchors}
+            valid = any(p in allowed for p in cuts)
+            if valid:
+                offset = next(i for i, p in enumerate(cuts) if p in allowed)
+                cuts = cuts[offset:] + cuts[:offset]
+        if valid:
+            lengths = [(b-a) % L_total or L_total for a, b in zip(cuts, cuts[1:]+cuts[:1])]
+            valid = all(length <= L_max and (len(cuts) == 1 or length >= L_min) for length in lengths)
+        if not valid:
+            return CircleSolution(0, [], [], [], float("inf"), False, None)
+        fidelity = float(calculateWeights(cuts[:-1], [cuts[-1]])[0])
+        segments = [Segment(a, b, length, lookup[a], lookup[b])
+                    for a, b, length in zip(cuts, cuts[1:]+cuts[:1], lengths)]
+        return CircleSolution(len(cuts), cuts+[cuts[0]],
+                              [lookup[p] for p in cuts]+[lookup[cuts[0]]],
+                              segments, 1.0-fidelity, True, cuts[0])
 
     # A short circular sequence can be assembled as one full-circle fragment.
     # L_min should constrain internal split fragments, not reject a valid
-    # one-fragment assembly that fits within the circular closing-fragment budget.
-    if L_total <= L_max_last:
+    # one-fragment assembly. L_total is the full physical circumference;
+    # L_max bounds cut-to-cut distance, excluding the repeated end overhang.
+    if L_total <= L_max:
         anchor_idxs = list(range(M)) if anchors is None else [int(a) % M for a in anchors]
         for s in anchor_idxs:
             if seq_id[s] < 0:
@@ -468,10 +499,6 @@ def split_circle_adaptive_weights(
             )
 
     if L_min > L_max or L_min <= 0:
-        return CircleSolution(0, [], [], [], float("inf"), False, None)
-
-    if L_max_last < L_min:
-        # impossible to place the last fragment
         return CircleSolution(0, [], [], [], float("inf"), False, None)
 
     # ---------- precompute successor windows [lo, hi) for each j in 0..2M-1 ----------
@@ -506,10 +533,8 @@ def split_circle_adaptive_weights(
                 dq.append(j)
                 a += 1
 
-            # expire predecessors beyond the allowed max
-            # NOTE: to reach the terminal node s+M, use L_max_last; else use L_max
-            curr_Lmax = L_max_last if i == s+M else L_max
-            while dq and pos_ext[i] - pos_ext[dq[0]] > curr_Lmax:
+            # Every edge uses physical distance, including the origin crossing.
+            while dq and pos_ext[i] - pos_ext[dq[0]] > L_max:
                 dq.popleft()
 
             if dq:
@@ -549,8 +574,26 @@ def split_circle_adaptive_weights(
     def seq_used(mask: int, seq_id_i: int) -> bool:
         return seq_id_i >= 0 and (mask >> seq_id_i) & 1
 
-    # anchors to try
+    # Adaptive search: begin at the input origin, then try high-fidelity
+    # anchors spread over the circle, then expand to the remaining candidates.
     anchor_idxs = list(range(M)) if anchors is None else [int(a) % M for a in anchors]
+    if fidelity_target is not None:
+        if not 0.0 <= fidelity_target <= 1.0:
+            raise ValueError('fidelity_target must be between zero and one')
+        if anchors is None:
+            valid = [i for i in anchor_idxs if seq_id[i] >= 0]
+            scores = calculateWeights([], [pos[i] for i in valid])
+            ranked = sorted(zip(valid, scores), key=lambda x: (-x[1], pos[x[0]]))
+            diverse = []
+            for bin_id in range(8):
+                chosen = next((i for i, _ in ranked if int(pos[i]*8/L_total) == bin_id), None)
+                if chosen is not None:
+                    diverse.append(chosen)
+            anchor_idxs = list(dict.fromkeys(([0] if seq_id[0] >= 0 else []) + diverse + [i for i, _ in ranked]))
+    if max_anchor_trials is not None:
+        if max_anchor_trials < 1:
+            raise ValueError('max_anchor_trials must be positive')
+        anchor_idxs = anchor_idxs[:max_anchor_trials]
 
     best_sol: Optional[CircleSolution] = None
     best_N: Optional[int] = None
@@ -601,15 +644,15 @@ def split_circle_adaptive_weights(
                 cand_indices: List[int] = []
                 cand_pos_mod: List[int] = []
                 for i in range(lo, hi):
-                    # ---- NEW: enforce tighter max length ONLY when targeting s+M ----
-                    seg_len = pos_ext[i] - pos_ext[node_j]
-                    if i == s+M:
-                        if seg_len > L_max_last or seg_len < L_min:
-                            continue
-                    else:
-                        if seg_len > L_max or seg_len < L_min:
-                            continue
-                    # ---------------------------------------------------------------
+                    # Successor windows already enforce this edge's length.
+                    # A partial path can finish in N_star edges only if its
+                    # remaining distance fits the remaining edge budget. Prune
+                    # before fidelity evaluation or label/history allocation.
+                    remaining_edges = N_star - layer
+                    remaining_distance = pos_ext[s+M] - pos_ext[i]
+                    if not (remaining_edges * L_min <= remaining_distance
+                            <= remaining_edges * L_max):
+                        continue
 
                     # uniqueness (allow s+M even if same as anchor since it's the same cut)
                     if id_ext[i] < 0 or (i != s+M and seq_used(mask_j, id_ext[i])):
@@ -662,6 +705,13 @@ def split_circle_adaptive_weights(
                         add_cost = 0.0
 
                     new_cost = 1.0 - w if full_set_fidelity else lab.cost + add_cost
+                    # Avoid allocating history tuples and labels for states
+                    # that cannot enter this node's beam. Equal-cost arrivals
+                    # still follow the existing tie-breaking order.
+                    if beam_by_node:
+                        heap = per_node_heaps.setdefault(i, [])
+                        if len(heap) >= beam_size and new_cost > -heap[0][0]:
+                            continue
                     new_tail = make_tail(tail_j, i)
                     new_mask = mask_j if i == s+M else update_mask(mask_j, id_ext[i])
 
@@ -750,6 +800,9 @@ def split_circle_adaptive_weights(
                 reached=True,
                 anchor_pos=pos[s],
             )
+
+        if best_sol is not None and fidelity_target is not None and 1.0-best_cost >= fidelity_target:
+            break
 
     return best_sol or CircleSolution(0, [], [], [], float("inf"), False, None)
 
